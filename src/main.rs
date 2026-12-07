@@ -57,21 +57,21 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(e),
         },
-        "add" => match need(1).and_then(|m| mb.blacklist(&m).map_err(|e| fail(e))) {
+        "add" => match need(1).and_then(|m| mb.blacklist(&m).map_err(fail)) {
             Ok(()) => {
                 println!("blacklisted {}", args[1]);
                 ExitCode::SUCCESS
             }
             Err(code) => code,
         },
-        "remove" => match need(1).and_then(|m| mb.unblacklist(&m).map_err(|e| fail(e))) {
+        "remove" => match need(1).and_then(|m| mb.unblacklist(&m).map_err(fail)) {
             Ok(n) => {
                 println!("removed {n} rule(s) for {}", args[1]);
                 ExitCode::SUCCESS
             }
             Err(code) => code,
         },
-        "check" => match need(1).and_then(|m| mb.is_blacklisted(&m).map_err(|e| fail(e))) {
+        "check" => match need(1).and_then(|m| mb.is_blacklisted(&m).map_err(fail)) {
             Ok(true) => {
                 println!("{}: blacklisted", args[1]);
                 ExitCode::SUCCESS

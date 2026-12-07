@@ -1,178 +1,259 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-module-blacklist: module blacklist component model.
+//! SigmaOS-module-blacklist: real kernel module blacklist management.
 //!
-//! Real implementation: blacklists, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Manages `blacklist <module>` / `install <module> /bin/false` /
+//! `options <module> …` directives across `/etc/modprobe.d/*.conf`
+//! (`SIGMAOS_MODPROBE_D_DIR` override). Reads existing rules,
+//! adds/removes entries in a managed file
+//! (`SIGMAOS_MODULE_BLACKLIST_FILE`, default
+//! `zz-sigmaos-blacklist.conf`), and validates module names against
+//! the kernel module naming rules.
 
-use std::collections::BTreeMap;
 use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Blacklist {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
-pub enum ModuleBlacklistError {
-    EmptyBlacklistName,
-    DuplicateBlacklist(String),
-    EmptyEventSubject,
+pub enum BlacklistError {
     Io(std::io::Error),
-    CorruptLine(usize),
+    InvalidModule(String),
+    NotFound(String),
+    Backend(&'static str),
 }
 
-impl fmt::Display for ModuleBlacklistError {
+impl fmt::Display for BlacklistError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyBlacklistName => write!(f, "blacklist name must not be empty"),
-            Self::DuplicateBlacklist(id) => write!(f, "duplicate blacklist {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
             Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::InvalidModule(m) => write!(f, "invalid module name {m:?}"),
+            Self::NotFound(m) => write!(f, "module {m:?} not blacklisted"),
+            Self::Backend(t) => write!(f, "{t} not available"),
         }
     }
 }
 
-impl std::error::Error for ModuleBlacklistError {}
+impl std::error::Error for BlacklistError {}
 
+impl From<std::io::Error> for BlacklistError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// One directive found in a modprobe.d file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleRule {
+    /// `blacklist`, `install`, `remove`, `options`, `softdep`, `alias`.
+    pub directive: String,
+    /// Module name the directive applies to.
+    pub module: String,
+    /// Remaining arguments (e.g. `/bin/false`, option key=vals).
+    pub args: String,
+    /// Source file name (basename).
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+}
+
+/// Validate a kernel module name: `[a-zA-Z0-9_-]+`, no path chars.
+pub fn validate_module(name: &str) -> Result<(), BlacklistError> {
+    let n = name.trim();
+    if n.is_empty()
+        || n.len() > 64
+        || !n
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(BlacklistError::InvalidModule(name.to_string()));
+    }
+    Ok(())
+}
+
+/// Blacklist manager over modprobe.d.
 pub struct ModuleBlacklist {
-    pub name: String,
-    blacklists: BTreeMap<String, Blacklist>,
-    events: BTreeMap<String, Event>,
+    conf_dir: PathBuf,
+    managed_file: PathBuf,
+    modules_dir: PathBuf,
 }
 
 impl ModuleBlacklist {
-    pub fn new(name: impl Into<String>) -> Self {
+    pub fn new() -> Self {
+        let conf_dir = std::env::var_os("SIGMAOS_MODPROBE_D_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/etc/modprobe.d"));
         Self {
-            name: name.into(),
-            blacklists: BTreeMap::new(),
-            events: BTreeMap::new(),
+            managed_file: std::env::var_os("SIGMAOS_MODULE_BLACKLIST_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| conf_dir.join("zz-sigmaos-blacklist.conf")),
+            modules_dir: std::env::var_os("SIGMAOS_MODULES_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/lib/modules")),
+            conf_dir,
         }
     }
 
-    pub fn add_blacklist(&mut self, item: Blacklist) -> Result<(), ModuleBlacklistError> {
-        if item.name.trim().is_empty() {
-            return Err(ModuleBlacklistError::EmptyBlacklistName);
-        }
-        let id = item.id.clone();
-        if self.blacklists.contains_key(&id) {
-            return Err(ModuleBlacklistError::DuplicateBlacklist(id.clone()));
-        }
-        self.blacklists.insert(id, item);
-        Ok(())
-    }
-
-    pub fn blacklist_count(&self) -> usize {
-        self.blacklists.len()
-    }
-
-    pub fn get_blacklist(&self, id: &str) -> Option<&Blacklist> {
-        self.blacklists.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), ModuleBlacklistError> {
-        if event.subject.trim().is_empty() {
-            return Err(ModuleBlacklistError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn blacklists(&self) -> impl Iterator<Item = &Blacklist> {
-        self.blacklists.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.blacklists.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ModuleBlacklistError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ModuleBlacklistError::Io(e)),
+    /// List all modules loadable on the running kernel
+    /// (`/lib/modules/$(uname -r)`), if present.
+    pub fn available_modules(&self) -> Vec<String> {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        let base = self.modules_dir.join(&kernel);
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            return out;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ModuleBlacklistError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_blacklist(Blacklist {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().map(|e| e == "ko").unwrap_or(false)
+                || p.to_string_lossy().ends_with(".ko.xz")
+                || p.to_string_lossy().ends_with(".ko.zst")
+            {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    out.push(stem.trim_end_matches(".ko").to_string());
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
             }
         }
-        Ok(store)
+        out.sort();
+        out
+    }
+
+    /// Parse all rules across conf_dir (and the managed file).
+    pub fn rules(&self) -> Result<Vec<ModuleRule>, BlacklistError> {
+        let mut out = Vec::new();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&self.conf_dir)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        files.sort();
+        for path in &files {
+            if path.extension().map(|e| e != "conf").unwrap_or(true) {
+                continue;
+            }
+            let fname = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            parse_conf(path, &fname, &mut out);
+        }
+        // Managed file may live outside conf_dir via env override.
+        if !files.contains(&self.managed_file) {
+            if let Some(fname) = self
+                .managed_file
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+            {
+                parse_conf(&self.managed_file, &fname, &mut out);
+            }
+        }
+        Ok(out)
+    }
+
+    /// All `blacklist` rules (module names).
+    pub fn blacklisted(&self) -> Result<Vec<String>, BlacklistError> {
+        Ok(self
+            .rules()?
+            .into_iter()
+            .filter(|r| r.directive == "blacklist")
+            .map(|r| r.module)
+            .collect())
+    }
+
+    /// Add `blacklist <module>` to the managed file.
+    pub fn blacklist(&self, module: &str) -> Result<(), BlacklistError> {
+        validate_module(module)?;
+        let mut text = std::fs::read_to_string(&self.managed_file).unwrap_or_default();
+        if text.lines().any(|l| {
+            let t = l.trim();
+            !t.starts_with('#')
+                && t.split_whitespace().next() == Some("blacklist")
+                && t.split_whitespace().nth(1) == Some(module)
+        }) {
+            return Ok(());
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("blacklist {module}\n"));
+        if let Some(p) = self.managed_file.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(&self.managed_file, text)?;
+        Ok(())
+    }
+
+    /// Remove `blacklist <module>` lines from the managed file.
+    /// Returns number of lines removed.
+    pub fn unblacklist(&self, module: &str) -> Result<usize, BlacklistError> {
+        validate_module(module)?;
+        let text = std::fs::read_to_string(&self.managed_file).unwrap_or_default();
+        let mut kept = Vec::new();
+        let mut removed = 0usize;
+        for line in text.lines() {
+            let t = line.trim();
+            let is_target = !t.starts_with('#')
+                && t.split_whitespace().next() == Some("blacklist")
+                && t.split_whitespace().nth(1) == Some(module);
+            if is_target {
+                removed += 1;
+            } else {
+                kept.push(line.to_string());
+            }
+        }
+        if removed > 0 {
+            std::fs::write(&self.managed_file, kept.join("\n") + "\n")?;
+        }
+        if removed == 0 {
+            return Err(BlacklistError::NotFound(module.to_string()));
+        }
+        Ok(removed)
+    }
+
+    /// Check whether `module` is blacklisted anywhere in modprobe.d.
+    pub fn is_blacklisted(&self, module: &str) -> Result<bool, BlacklistError> {
+        validate_module(module)?;
+        Ok(self
+            .rules()?
+            .iter()
+            .any(|r| r.directive == "blacklist" && r.module == module))
+    }
+
+    /// Check if a module is currently loaded (`/proc/modules`).
+    pub fn is_loaded(&self, module: &str) -> bool {
+        std::fs::read_to_string("/proc/modules")
+            .map(|t| {
+                t.lines()
+                    .any(|l| l.split_whitespace().next() == Some(module))
+            })
+            .unwrap_or(false)
+    }
+}
+
+/// Parse one modprobe.d file into rules, appending to `out`.
+fn parse_conf(path: &Path, fname: &str, out: &mut Vec<ModuleRule>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for (i, line) in text.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = t.split_whitespace().collect();
+        if f.len() < 2 {
+            continue;
+        }
+        out.push(ModuleRule {
+            directive: f[0].to_string(),
+            module: f[1].to_string(),
+            args: f[2..].join(" "),
+            file: fname.to_string(),
+            line: i + 1,
+        });
+    }
+}
+
+impl Default for ModuleBlacklist {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -180,61 +261,63 @@ impl ModuleBlacklist {
 mod tests {
     use super::*;
 
-    fn sample_blacklist(id: &str, name: &str) -> Blacklist {
-        Blacklist {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    fn make_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sigmaos-mbl-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
     }
 
     #[test]
-    fn test_create() {
-        let m = ModuleBlacklist::new("ModuleBlacklist");
-        assert_eq!(m.name, "ModuleBlacklist");
-        assert_eq!(m.blacklist_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_blacklist() {
-        let mut m = ModuleBlacklist::new("ModuleBlacklist");
-        m.add_blacklist(sample_blacklist("a1", "Alpha")).unwrap();
-        assert_eq!(m.blacklist_count(), 1);
-        assert!(m.get_blacklist("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = ModuleBlacklist::new("ModuleBlacklist");
-        assert!(m.add_blacklist(sample_blacklist("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = ModuleBlacklist::new("ModuleBlacklist");
-        m.add_blacklist(sample_blacklist("x", "One")).unwrap();
-        assert!(m.add_blacklist(sample_blacklist("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = ModuleBlacklist::new("ModuleBlacklist");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
+    fn test_blacklist_roundtrip() {
+        let d = make_dir("rt");
+        let mb = ModuleBlacklist {
+            conf_dir: d.clone(),
+            managed_file: d.join("zz-sigmaos-blacklist.conf"),
+            modules_dir: d.join("modules"),
         };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
+        mb.blacklist("snd_hda_intel").unwrap();
+        mb.blacklist("nouveau").unwrap();
+        // idempotent
+        mb.blacklist("nouveau").unwrap();
+        let bl = mb.blacklisted().unwrap();
+        assert!(bl.contains(&"snd_hda_intel".to_string()));
+        assert!(bl.contains(&"nouveau".to_string()));
+        assert!(mb.is_blacklisted("nouveau").unwrap());
+        assert_eq!(mb.unblacklist("nouveau").unwrap(), 1);
+        assert!(!mb.is_blacklisted("nouveau").unwrap());
+        assert!(mb.unblacklist("nouveau").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_parse_existing_conf() {
+        let d = make_dir("parse");
+        std::fs::write(
+            d.join("blacklist.conf"),
+            "# comment\nblacklist pcspkr\ninstall snd_hda_intel /bin/false\noptions usbcore autosuspend=2\n",
+        )
+        .unwrap();
+        let mb = ModuleBlacklist {
+            conf_dir: d.clone(),
+            managed_file: d.join("managed.conf"),
+            modules_dir: d.join("modules"),
         };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        let rules = mb.rules().unwrap();
+        assert_eq!(rules.len(), 3);
+        assert!(rules.iter().any(|r| r.directive == "install"
+            && r.module == "snd_hda_intel"
+            && r.args == "/bin/false"));
+        let bl = mb.blacklisted().unwrap();
+        assert_eq!(bl, ["pcspkr"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_validate_module() {
+        assert!(validate_module("snd_hda_intel").is_ok());
+        assert!(validate_module("../evil").is_err());
+        assert!(validate_module("a b").is_err());
+        assert!(validate_module("").is_err());
     }
 }

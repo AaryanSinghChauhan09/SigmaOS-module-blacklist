@@ -1,20 +1,21 @@
-//! SigmaOS-module-blacklist — CLI over the persistent blacklist store.
+//! SigmaOS-module-blacklist — kernel module blacklist CLI.
 //!
 //! Commands:
-//!   blacklist add <id> <name> [kind] [detail]
-//!   blacklist list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   list                 List all blacklist rules in modprobe.d
+//!   blacklisted          List blacklisted module names
+//!   add MODULE           Add `blacklist MODULE` to managed file
+//!   remove MODULE        Remove `blacklist MODULE` from managed file
+//!   check MODULE         Is MODULE blacklisted? (exit 0/1)
+//!   loaded MODULE        Is MODULE currently loaded?
+//!   available [FILTER]   List modules shipped for running kernel
+//!   rules                List all modprobe.d directives
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_MODULE_BLACKLIST_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/module-blacklist.db`.
+//! Env: SIGMAOS_MODPROBE_D_DIR, SIGMAOS_MODULE_BLACKLIST_FILE,
+//! SIGMAOS_MODULES_DIR.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use module_blacklist::{Blacklist, Event, ModuleBlacklist};
+use module_blacklist::ModuleBlacklist;
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-module-blacklist: {msg}");
@@ -23,142 +24,97 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sigmaos-module-blacklist [--store PATH] <command>\n\
+        "usage: sigmaos-module-blacklist <command>\n\
          \n\
          commands:\n\
-         \x20 blacklist add <id> <name> [kind] [detail]\n\
-         \x20 blacklist list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 list\n\
+         \x20 blacklisted\n\
+         \x20 add MODULE\n\
+         \x20 remove MODULE\n\
+         \x20 check MODULE\n\
+         \x20 loaded MODULE\n\
+         \x20 available [FILTER]\n\
+         \x20 rules"
     );
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_MODULE_BLACKLIST_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/module-blacklist.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/module-blacklist.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("module-blacklist.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match ModuleBlacklist::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "blacklist" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_blacklist(Blacklist {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    let mb = ModuleBlacklist::new();
+    let need =
+        |n: usize| -> Result<String, ExitCode> { args.get(n).cloned().ok_or_else(|| usage()) };
+    match args[0].as_str() {
+        "list" | "blacklisted" => match mb.blacklisted() {
+            Ok(list) => {
+                for m in list {
+                    println!("{m}");
                 }
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for it in store.blacklists() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+        "add" => match need(1).and_then(|m| mb.blacklist(&m).map_err(|e| fail(e))) {
+            Ok(()) => {
+                println!("blacklisted {}", args[1]);
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
+            Err(code) => code,
         },
-        "stats" => {
-            println!("blacklists: {}", store.blacklist_count());
-            println!("events: {}", store.event_count());
+        "remove" => match need(1).and_then(|m| mb.unblacklist(&m).map_err(|e| fail(e))) {
+            Ok(n) => {
+                println!("removed {n} rule(s) for {}", args[1]);
+                ExitCode::SUCCESS
+            }
+            Err(code) => code,
+        },
+        "check" => match need(1).and_then(|m| mb.is_blacklisted(&m).map_err(|e| fail(e))) {
+            Ok(true) => {
+                println!("{}: blacklisted", args[1]);
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                println!("{}: not blacklisted", args[1]);
+                ExitCode::from(1)
+            }
+            Err(code) => code,
+        },
+        "loaded" => match need(1) {
+            Ok(m) => {
+                if mb.is_loaded(&m) {
+                    println!("{m}: loaded");
+                    ExitCode::SUCCESS
+                } else {
+                    println!("{m}: not loaded");
+                    ExitCode::from(1)
+                }
+            }
+            Err(code) => code,
+        },
+        "available" => {
+            let filter = args.get(1).map(String::as_str).unwrap_or("");
+            for m in mb.available_modules() {
+                if filter.is_empty() || m.contains(filter) {
+                    println!("{m}");
+                }
+            }
+            ExitCode::SUCCESS
         }
+        "rules" => match mb.rules() {
+            Ok(rules) => {
+                for r in rules {
+                    println!(
+                        "{}:{}: {} {} {}",
+                        r.file, r.line, r.directive, r.module, r.args
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

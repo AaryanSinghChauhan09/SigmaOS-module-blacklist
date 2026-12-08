@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-module-blacklist — kernel module blacklist CLI.
 //!
 //! Commands:

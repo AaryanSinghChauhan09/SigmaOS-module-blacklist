@@ -23,9 +23,7 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-module-blacklist <command>\n\
+const USAGE: &str = "usage: sigmaos-module-blacklist <command>\n\
          \n\
          commands:\n\
          \x20 list\n\
@@ -35,15 +33,22 @@ fn usage() -> ! {
          \x20 check MODULE\n\
          \x20 loaded MODULE\n\
          \x20 available [FILTER]\n\
-         \x20 rules"
-    );
+         \x20 rules";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
     std::process::exit(2);
+}
+
+fn help() -> ! {
+    println!("{USAGE}");
+    std::process::exit(0);
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        usage();
+        help();
     }
     let mb = ModuleBlacklist::new();
     let need =

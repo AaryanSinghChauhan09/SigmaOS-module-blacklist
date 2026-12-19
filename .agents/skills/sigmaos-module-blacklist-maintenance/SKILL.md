@@ -1,6 +1,6 @@
 ---
 name: sigmaos-module-blacklist-maintenance
-description: Maintain SigmaOS-module-blacklist (system): module blacklist component
+description: "Maintain SigmaOS-module-blacklist (system): module blacklist component"
 ---
 
 # SigmaOS-module-blacklist Maintenance & Parity Skill

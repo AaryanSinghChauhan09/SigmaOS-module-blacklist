@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** module blacklist component
+- **Description:** real kernel module blacklist management
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-module-blacklist` · Version `0.1.0` · Kind `kernel_subsystem` · Category `Kernel`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

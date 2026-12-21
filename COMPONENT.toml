@@ -3,7 +3,7 @@ name = "SigmaOS-module-blacklist"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "module blacklist component"
+description = "real kernel module blacklist management"
 upstream = []
 
 [contract]

@@ -7,7 +7,7 @@ description = "real kernel module blacklist management"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-module-blacklist"]
 depends_on = []
 
 [maturity]

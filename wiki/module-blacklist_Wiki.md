@@ -4,7 +4,7 @@ module blacklist component
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-module-blacklist`
 - **Maturity:** Implemented
 - **Language:** rust
 

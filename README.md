@@ -1,6 +1,6 @@
 # SigmaOS-module-blacklist
 
-- **Description:** module blacklist component
+- **Description:** real kernel module blacklist management
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~450 non-empty LOC
 - **Tests:** `tests/` present
